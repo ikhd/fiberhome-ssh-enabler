@@ -2,8 +2,6 @@
 
 # FiberHome SSH Enabler
 
-[![FiberHome SSH Enabler](images/icon.png)](images/icon.png)
-
 **تفعيل SSH على راوترات FiberHome بطريقة آمنة وموثوقة — من Windows و macOS**
 
 *Securely and reliably enable SSH on FiberHome routers — from Windows & macOS*
