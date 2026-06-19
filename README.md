@@ -104,17 +104,19 @@ ssh root@192.168.8.1
 | Username | `superadmin` |
 | Password | `F1ber$dm` |
 
-إذا كنت تستخدم بيانات مختلفة، أنشئ ملف `credentials.json`:
+إذا كنت تستخدم بيانات مختلفة، أنشئ ملف `config.json`:
 
 | النظام | المسار |
 | ------ | ------ |
-| Windows | `%USERPROFILE%\.fiberguard\credentials.json` |
-| macOS / Linux | `~/.fiberguard/credentials.json` |
+| Windows | `%USERPROFILE%\.fiberguard\config.json` |
+| macOS / Linux | `~/.fiberguard/config.json` |
 
 ```json
 {
-  "username": "superadmin",
-  "password": "your_router_password"
+  "auth": {
+    "user": "myadmin",
+    "pwd": "my_router_password"
+  }
 }
 ```
 
@@ -129,7 +131,7 @@ ssh root@192.168.8.1
 ## 🩺 استكشاف الأخطاء
 
 **❌ Login failed**
-بيانات اعتماد الراوتر غير صحيحة. تحقّق من `username` و `password` (الافتراضي `superadmin` / `F1ber$dm`)، أو أنشئ ملف `credentials.json`.
+بيانات اعتماد الراوتر غير صحيحة. تحقّق من `username` و `password` (الافتراضي `superadmin` / `F1ber$dm`)، أو أنشئ ملف `config.json`.
 
 **⚠️ PC and router on different /24 subnets**
 جهازك والراوتر ليسا على نفس الشبكة. تأكّد من اتصالك بشبكة الراوتر. يمكن تجاهل التحذير — البرنامج سيحاول طريقة Inline Payload (قد تستغرق وقتاً أطول).
@@ -250,17 +252,19 @@ Default router credentials:
 | Username | `superadmin` |
 | Password | `F1ber$dm` |
 
-If you use different credentials, create a `credentials.json` file:
+If you use different credentials, create a `config.json` file:
 
 | OS | Path |
 | -- | ---- |
-| Windows | `%USERPROFILE%\.fiberguard\credentials.json` |
-| macOS / Linux | `~/.fiberguard/credentials.json` |
+| Windows | `%USERPROFILE%\.fiberguard\config.json` |
+| macOS / Linux | `~/.fiberguard/config.json` |
 
 ```json
 {
-  "username": "superadmin",
-  "password": "your_router_password"
+  "auth": {
+    "user": "myadmin",
+    "pwd": "my_router_password"
+  }
 }
 ```
 
@@ -275,7 +279,7 @@ If you use different credentials, create a `credentials.json` file:
 ## 🩺 Troubleshooting
 
 **❌ Login failed**
-Wrong router credentials. Check `username` / `password` (default `superadmin` / `F1ber$dm`), or create a `credentials.json` file.
+Wrong router credentials. Check `username` / `password` (default `superadmin` / `F1ber$dm`), or create a `config.json` file.
 
 **⚠️ PC and router on different /24 subnets**
 Your PC and router are on different networks. Make sure you're connected to the router. The warning can be ignored — the script will fall back to Inline Payload (may take longer).
