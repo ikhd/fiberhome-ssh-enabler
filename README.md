@@ -22,6 +22,8 @@
 
 - 🔓 **تفعيل SSH آلي** — بدون telnet أو تدخّل يدوي معقّد
 - 🔑 **كلمة مرور عشوائية آمنة** — مشفّرة بـ MD5-crypt وتُحفظ محلياً
+- 🔁 **استمرارية اختيارية بعد إعادة التشغيل** — عبر `--persist`
+- 🔄 **تغيير أو إعادة توليد كلمة مرور SSH** — عبر `--change-password` و `--regenerate-password`
 - 💻 **يدعم Windows و macOS** — نفس السكريبت على النظامين
 - 📡 **طريقتان للتسليم** — HTTP server (الأسرع) و inline payload (احتياطي)
 - 🔍 **كشف الـ LAN تلقائياً** — والتحقق من الاتصال قبل البدء
@@ -74,6 +76,25 @@ python enable_router_ssh.py
 python3 enable_router_ssh.py
 ```
 
+### أوامر اختيارية
+
+```bash
+# استعادة SSH تلقائياً بعد إعادة تشغيل الراوتر
+python enable_router_ssh.py --persist
+
+# تغيير كلمة مرور SSH باستخدام إدخال مخفي
+python enable_router_ssh.py --change-password
+
+# إنشاء كلمة مرور SSH عشوائية جديدة
+python enable_router_ssh.py --regenerate-password
+```
+
+يمكن دمج `--persist` مع أحد خياري كلمة المرور، مثلاً:
+
+```bash
+python enable_router_ssh.py --persist --change-password
+```
+
 ### مثال على مخرجات ناجحة
 
 ```text
@@ -120,9 +141,11 @@ ssh root@192.168.8.1
 
 ## 🔐 الأمان والخصوصية
 
-- 🔑 **كلمة المرور** تُحفظ في `~/.fiberguard/ssh_password.txt` بصلاحيات محدودة (`600`)
+- 🔑 **كلمة المرور** تُحفظ في `~/.fiberguard/ssh_password.txt` بصلاحيات محدودة (`600`) بعد نجاح التفعيل
 - ♻️ إذا كانت كلمة المرور موجودة مسبقاً، يعيد البرنامج استخدامها
-- 🔁 **SSH يُعطّل بعد إعادة تشغيل الراوتر** — شغّل البرنامج مجدداً لإعادة تفعيله
+- 🔁 الوضع الافتراضي يبقى مؤقتاً؛ استخدم `--persist` لاستعادة SSH تلقائياً بعد إعادة التشغيل
+- 🧩 وضع الاستمرارية يحفظ نسخة `shadow` وسكريبت الاستعادة تحت `/data/fiberhome-ssh/` مع الحفاظ على حسابات النظام الأخرى
+- 🛡️ قاعدة SSH في جدار الحماية مقيّدة بواجهة LAN وعنوان الراوتر
 - 📩 البرنامج يفعّل SMS مؤقتاً للتواصل مع الراوتر، ثم يستعيد الإعداد الأصلي تلقائياً
 - 🔒 **يعمل محلياً فقط** — لا يتصل بأي خادم خارجي، وكلمة المرور لا تُرسل إلا لراوترك الخاص
 
@@ -142,14 +165,18 @@ ping 192.168.8.1        # تأكّد من الاتصال بالراوتر
 # ثم أعد تشغيل الراوتر وشغّل البرنامج مجدداً
 ```
 
+**⚠️ `--persist` لا يعمل على إصدار مختلف من الراوتر**
+وضع الاستمرارية يتطلب مساحة `/data` قابلة للكتابة ودعم OpenWrt UCI/firewall include. يبقى الوضع المؤقت الأصلي متاحاً إذا لم يدعم إصدار الراوتر هذه الآلية.
+
 ## 🔬 كيف يعمل
 
 1. **الاتصال** — تسجيل الدخول للراوتر
-2. **التحضير** — توليد كلمة مرور و MD5-crypt hash
+2. **التحضير** — توليد أو قراءة كلمة المرور وإنشاء MD5-crypt hash
 3. **الإرسال** — محاولة HTTP، ثم Inline Payload عند الفشل
-4. **التفعيل** — تثبيت Dropbear SSH وتحديث الـ firewall
-5. **التحقق** — انتظار الاستجابة على المنفذ 22
-6. **الإنهاء** — استعادة إعدادات SMS
+4. **التفعيل** — تحديث تجزئة `root` فقط في نسخة من ملف `shadow` وتشغيل Dropbear وتحديث الـ firewall
+5. **الاستمرارية الاختيارية** — عند استخدام `--persist`، حفظ ملفات الاستعادة تحت `/data` وربطها ببدء جدار الحماية
+6. **التحقق** — انتظار الاستجابة على المنفذ 22
+7. **الإنهاء** — حفظ كلمة المرور محلياً بعد نجاح التفعيل واستعادة إعدادات SMS
 
 ```text
 enable_router_ssh.py        # السكريبت الرئيسي
@@ -170,6 +197,8 @@ enable_router_ssh.py        # السكريبت الرئيسي
 
 - 🔓 **Automatic SSH enabling** — no telnet or complex manual steps
 - 🔑 **Secure random password** — MD5-crypt hashed and stored locally
+- 🔁 **Optional reboot persistence** — with `--persist`
+- 🔄 **SSH password rotation/regeneration** — with `--change-password` and `--regenerate-password`
 - 💻 **Windows & macOS support** — same script on both systems
 - 📡 **Two delivery methods** — HTTP server (fast) and inline payload (fallback)
 - 🔍 **Automatic LAN detection** — verifies connectivity before starting
@@ -220,6 +249,25 @@ python enable_router_ssh.py
 python3 enable_router_ssh.py
 ```
 
+### Optional commands
+
+```bash
+# Restore SSH automatically after router reboot
+python enable_router_ssh.py --persist
+
+# Change the SSH password using hidden input
+python enable_router_ssh.py --change-password
+
+# Generate a fresh random SSH password
+python enable_router_ssh.py --regenerate-password
+```
+
+`--persist` can be combined with either password mode, for example:
+
+```bash
+python enable_router_ssh.py --persist --change-password
+```
+
 ### Example of a successful run
 
 ```text
@@ -266,9 +314,11 @@ If you use different credentials, create a `credentials.json` file:
 
 ## 🔐 Security & Privacy
 
-- 🔑 The **password** is stored at `~/.fiberguard/ssh_password.txt` with restricted permissions (`600`)
+- 🔑 The **password** is stored at `~/.fiberguard/ssh_password.txt` with restricted permissions (`600`) after SSH enablement succeeds
 - ♻️ If a password already exists, the script reuses it
-- 🔁 **SSH is disabled after a router reboot** — run the script again to re-enable
+- 🔁 Default mode remains temporary; use `--persist` to restore SSH automatically after reboot
+- 🧩 Persistent mode keeps the shadow copy and restore script under `/data/fiberhome-ssh/` while preserving the router's other shadow entries
+- 🛡️ The SSH firewall rule is scoped to the LAN interface and router address
 - 📩 The script temporarily enables SMS to talk to the router, then restores the original setting
 - 🔒 **Runs entirely locally** — no external servers; your password only ever goes to your own router
 
@@ -288,14 +338,18 @@ ping 192.168.8.1        # confirm you can reach the router
 # then reboot the router and run the script again
 ```
 
+**⚠️ `--persist` is unsupported on a firmware variant**
+Persistent mode requires writable `/data` storage plus OpenWrt UCI/firewall include support. The original temporary mode remains available when a firmware variant does not provide those facilities.
+
 ## 🔬 How it works
 
 1. **Connect** — log in to the router
-2. **Prepare** — generate a password and MD5-crypt hash
+2. **Prepare** — load or generate the password and build an MD5-crypt hash
 3. **Deliver** — try HTTP first, fall back to Inline Payload
-4. **Enable** — install Dropbear SSH and update the firewall
-5. **Verify** — wait for a response on port 22
-6. **Cleanup** — restore SMS settings
+4. **Enable** — replace only root's hash in a copy of the existing shadow file, start Dropbear, and update the firewall
+5. **Optional persistence** — with `--persist`, store the restore state under `/data` and register a firewall-start hook
+6. **Verify** — wait for a response on port 22
+7. **Cleanup** — save the local password after successful enablement and restore SMS settings
 
 ```text
 enable_router_ssh.py        # main script

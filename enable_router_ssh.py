@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""One-shot SSH enabler for the user's FiberHome router.
+"""Enable and optionally persist SSH access on a FiberHome router.
 
 This uses the local router API helpers bundled in this folder. It is intended
 for the owner's LAN only.
 """
 from __future__ import annotations
 
+import argparse
 import contextlib
+import getpass
 import hashlib
 import http.server
 import ipaddress
@@ -30,6 +32,11 @@ ROUTER_IP = "192.168.8.1"
 HTTP_PORT = 8765
 PASS_FILE = Path.home() / ".fiberguard" / "ssh_password.txt"
 SHADOW_SALT = "fbssh"
+PERSIST_DIR = "/data/fiberhome-ssh"
+PERSIST_SHADOW = f"{PERSIST_DIR}/shadow"
+PERSIST_ORIGINAL = f"{PERSIST_DIR}/shadow.original"
+PERSIST_RESTORE = f"{PERSIST_DIR}/restore.sh"
+DROPBEAR_KEY = "/data/dropbear_rsa_key"
 
 
 def _to64(value: int, length: int) -> str:
@@ -85,60 +92,191 @@ def md5_crypt(password: str, salt: str = SHADOW_SALT) -> str:
     return f"{magic}{salt}${encoded}"
 
 
-def local_ip_for_router() -> str:
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+def generate_password() -> str:
+    """Generate a random SSH password using the project's safe character set."""
+    alphabet = string.ascii_letters + string.digits + "@%+=_"
+    return "".join(secrets.choice(alphabet) for _ in range(18))
+
+
+def load_saved_password() -> str | None:
+    """Return the locally stored SSH password when one is available."""
     try:
-        s.connect((ROUTER_IP, 80))
-        return s.getsockname()[0]
-    finally:
-        s.close()
+        password = PASS_FILE.read_text(encoding="utf-8").strip()
+        return password or None
+    except (OSError, UnicodeError):
+        return None
+
+
+def save_password(password: str) -> None:
+    """Atomically save the SSH password locally after router-side success."""
+    PASS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = PASS_FILE.with_name(f".{PASS_FILE.name}.{os.getpid()}.tmp")
+    temporary.write_text(password + "\n", encoding="utf-8")
+    with contextlib.suppress(Exception):
+        os.chmod(temporary, 0o600)
+    os.replace(temporary, PASS_FILE)
+    with contextlib.suppress(Exception):
+        os.chmod(PASS_FILE, 0o600)
+
+
+def save_password_safely(password: str) -> None:
+    """Save the local password without hiding an otherwise successful run."""
+    try:
+        save_password(password)
+    except OSError as exc:
+        print(f"Warning: SSH is active, but the local password file could not be saved: {exc}")
 
 
 def get_or_create_password() -> str:
-    if PASS_FILE.exists():
-        return PASS_FILE.read_text(encoding="utf-8").strip()
-
-    alphabet = string.ascii_letters + string.digits + "@%+=_"
-    password = "".join(secrets.choice(alphabet) for _ in range(18))
-    PASS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    PASS_FILE.write_text(password + "\n", encoding="utf-8")
-    with contextlib.suppress(Exception):
-        os.chmod(PASS_FILE, 0o600)
-    return password
+    """Return the saved SSH password, or generate one without saving it yet."""
+    return load_saved_password() or generate_password()
 
 
-def make_payload(root_hash: str) -> str:
+def prompt_new_password() -> str | None:
+    """Prompt twice for a new SSH password without exposing it in shell history."""
+    first = getpass.getpass("New SSH password: ")
+    if not first:
+        print("Password cannot be empty.")
+        return None
+    second = getpass.getpass("Confirm SSH password: ")
+    if first != second:
+        print("Passwords do not match.")
+        return None
+    return first
+
+
+def make_restore_script() -> str:
+    """Return the idempotent router-side script used for reboot persistence."""
+    return f"""#!/bin/sh
+ROUTER_IP='{ROUTER_IP}'
+PERSIST_DIR='{PERSIST_DIR}'
+SHADOW='{PERSIST_SHADOW}'
+KEY='{DROPBEAR_KEY}'
+
+[ -s "$SHADOW" ] || exit 1
+
+umount /etc/shadow 2>/dev/null || true
+mount --bind "$SHADOW" /etc/shadow || exit 1
+
+[ -s "$KEY" ] || dropbearkey -t rsa -f "$KEY" >/dev/null 2>&1 || exit 1
+
+listener_up() {{
+    if command -v netstat >/dev/null 2>&1; then
+        netstat -lnt 2>/dev/null | grep -Fq "$ROUTER_IP:22"
+        return $?
+    fi
+    pidof dropbear >/dev/null 2>&1
+}}
+
+if ! listener_up; then
+    dropbear -p "$ROUTER_IP:22" -r "$KEY" >/tmp/fiberhome-ssh-dropbear.log 2>&1 || exit 1
+fi
+
+LAN_IF="$(ip route show 192.168.8.0/24 2>/dev/null | awk '
+    / dev / {{
+        for (i = 1; i <= NF; i++) {{
+            if ($i == "dev") {{ print $(i + 1); exit }}
+        }}
+    }}')"
+[ -n "$LAN_IF" ] || LAN_IF='br0'
+
+iptables -C INPUT -i "$LAN_IF" -d "$ROUTER_IP" -p tcp --dport 22 -j ACCEPT 2>/dev/null || \
+    iptables -I INPUT 1 -i "$LAN_IF" -d "$ROUTER_IP" -p tcp --dport 22 -j ACCEPT
+"""
+
+
+def make_payload(root_hash: str, persist: bool = False) -> str:
+    """Build the router-side SSH enable/password-update payload."""
+    persistence_setup = ""
+    if persist:
+        restore_script = make_restore_script().rstrip("\n")
+        persistence_setup = f"""
+cat > '{PERSIST_RESTORE}' <<'FHSSH_RESTORE'
+{restore_script}
+FHSSH_RESTORE
+chmod 700 '{PERSIST_RESTORE}' || exit 1
+
+command -v uci >/dev/null 2>&1 || exit 1
+INC_SECTION=''
+for SECTION in $(uci show firewall 2>/dev/null | \
+    sed -n 's/^firewall\\.\\([^=]*\\)=include$/\\1/p'); do
+    if [ "$(uci -q get firewall.$SECTION.path 2>/dev/null)" = '{PERSIST_RESTORE}' ]; then
+        INC_SECTION="$SECTION"
+        break
+    fi
+done
+if [ -z "$INC_SECTION" ]; then
+    INC_SECTION="$(uci add firewall include)" || exit 1
+fi
+uci set firewall.$INC_SECTION.path='{PERSIST_RESTORE}' || exit 1
+uci set firewall.$INC_SECTION.reload='1' || exit 1
+uci commit firewall || exit 1
+"""
+
+    persist_flag = "1" if persist else "0"
     return f"""#!/bin/sh
 ROOT_HASH='{root_hash}'
+PERSIST_REQUEST='{persist_flag}'
+PERSIST_DIR='{PERSIST_DIR}'
+PERSIST_SHADOW='{PERSIST_SHADOW}'
+PERSIST_ORIGINAL='{PERSIST_ORIGINAL}'
 
-[ -f /data/shadow_orig ] || cp /etc/shadow /data/shadow_orig 2>/dev/null
-umount /etc/shadow 2>/dev/null
+umount /etc/shadow 2>/dev/null || true
 
-cat > /tmp/shadow_new <<EOF
-root:${{ROOT_HASH}}:18673:0:99999:7:::
-daemon:*:0:0:99999:7:::
-ftp:*:0:0:99999:7:::
-network:*:0:0:99999:7:::
-nobody:*:0:0:99999:7:::
-dnsmasq:*:0:0:99999:7:::
-sshd:*:0:0:99999:7:::
-EOF
-
-mount --bind /tmp/shadow_new /etc/shadow
-
-KEY=/data/dropbear_rsa_key
-[ -d /data ] || KEY=/tmp/dropbear_rsa_key
-[ -f "$KEY" ] || dropbearkey -t rsa -f "$KEY" 2>/dev/null
-
-pidof dropbear >/dev/null
-if [ $? -ne 0 ]; then
-    dropbear -p {ROUTER_IP}:22 -r "$KEY"
+if [ "$PERSIST_REQUEST" = '1' ]; then
+    [ -d /data ] && [ -w /data ] || exit 1
+    mkdir -p "$PERSIST_DIR" || exit 1
+    if [ ! -s "$PERSIST_ORIGINAL" ]; then
+        cp /etc/shadow "$PERSIST_ORIGINAL" || exit 1
+        chmod 600 "$PERSIST_ORIGINAL" 2>/dev/null || true
+    fi
 fi
 
-iptables -C INPUT -p tcp --dport 22 -j ACCEPT 2>/dev/null
-if [ $? -ne 0 ]; then
-    iptables -I INPUT 1 -p tcp --dport 22 -j ACCEPT
+if [ -s "$PERSIST_SHADOW" ]; then
+    SHADOW_SOURCE="$PERSIST_SHADOW"
+    SHADOW_TARGET="$PERSIST_SHADOW"
+elif [ "$PERSIST_REQUEST" = '1' ]; then
+    SHADOW_SOURCE='/etc/shadow'
+    SHADOW_TARGET="$PERSIST_SHADOW"
+else
+    SHADOW_SOURCE='/etc/shadow'
+    SHADOW_TARGET='/tmp/fiberhome_ssh_shadow'
 fi
+
+SHADOW_TMP="${{SHADOW_TARGET}}.tmp.$$"
+if ! awk -F: -v OFS=: -v root_hash="$ROOT_HASH" '
+    $1 == "root" {{ $2 = root_hash; found = 1 }}
+    {{ print }}
+    END {{ if (!found) exit 1 }}
+' "$SHADOW_SOURCE" > "$SHADOW_TMP"; then
+    rm -f "$SHADOW_TMP"
+    exit 1
+fi
+chmod 600 "$SHADOW_TMP" 2>/dev/null || true
+mv "$SHADOW_TMP" "$SHADOW_TARGET" || exit 1
+{persistence_setup}
+mount --bind "$SHADOW_TARGET" /etc/shadow || exit 1
+
+KEY='{DROPBEAR_KEY}'
+[ -d /data ] || KEY='/tmp/dropbear_rsa_key'
+[ -s "$KEY" ] || dropbearkey -t rsa -f "$KEY" >/dev/null 2>&1 || exit 1
+
+if command -v netstat >/dev/null 2>&1; then
+    netstat -lnt 2>/dev/null | grep -Fq '{ROUTER_IP}:22' || \
+        dropbear -p '{ROUTER_IP}:22' -r "$KEY" >/tmp/fiberhome-ssh-dropbear.log 2>&1 || exit 1
+elif ! pidof dropbear >/dev/null 2>&1; then
+    dropbear -p '{ROUTER_IP}:22' -r "$KEY" >/tmp/fiberhome-ssh-dropbear.log 2>&1 || exit 1
+fi
+
+LAN_IF="$(ip route show 192.168.8.0/24 2>/dev/null | awk '
+    / dev / {{
+        for (i = 1; i <= NF; i++) {{
+            if ($i == "dev") {{ print $(i + 1); exit }}
+        }}
+    }}')"
+[ -n "$LAN_IF" ] || LAN_IF='br0'
+iptables -C INPUT -i "$LAN_IF" -d '{ROUTER_IP}' -p tcp --dport 22 -j ACCEPT 2>/dev/null || \
+    iptables -I INPUT 1 -i "$LAN_IF" -d '{ROUTER_IP}' -p tcp --dport 22 -j ACCEPT
 """
 
 
@@ -153,6 +291,15 @@ def likely_same_lan(local_ip: str, router_ip: str) -> bool:
         return local_net == router_net
     except ValueError:
         return False
+
+
+def local_ip_for_router() -> str:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect((ROUTER_IP, 80))
+        return s.getsockname()[0]
+    finally:
+        s.close()
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
@@ -256,14 +403,62 @@ def send_inline_payload(client: RouterClient, payload: str, delay: float = 0.3) 
     send_sms_commands(client, ["chmod +x /tmp/ssh_enable.sh", "sh /tmp/ssh_enable.sh"], delay=0.5)
 
 
-def main() -> int:
+def parse_args(argv=None):
+    """Parse command-line options while keeping the original mode as default."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--persist",
+        action="store_true",
+        help="restore SSH automatically after router reboot",
+    )
+    password_group = parser.add_mutually_exclusive_group()
+    password_group.add_argument(
+        "--change-password",
+        action="store_true",
+        help="prompt for and apply a new SSH password",
+    )
+    password_group.add_argument(
+        "--regenerate-password",
+        action="store_true",
+        help="generate and apply a fresh random SSH password",
+    )
+    return parser.parse_args(argv)
+
+
+def print_success(password: str, persist: bool, password_changed: bool) -> None:
+    print("")
+    if password_changed:
+        print("SSH password updated.")
+    else:
+        print("SSH is enabled.")
+    print(f"Login command: ssh root@{ROUTER_IP}")
+    print(f"Password: {password}")
+    print("")
+    if persist:
+        print("SSH persistence is enabled and will be restored after reboot.")
+    else:
+        print("Note: use --persist to restore SSH automatically after a router reboot.")
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+
     with contextlib.suppress(Exception):
         sys.stdout.reconfigure(line_buffering=True)
 
-    password = get_or_create_password()
+    if args.change_password:
+        password = prompt_new_password()
+        if password is None:
+            return 2
+    elif args.regenerate_password:
+        password = generate_password()
+    else:
+        password = get_or_create_password()
+
+    password_changed = args.change_password or args.regenerate_password
     root_hash = md5_crypt(password)
     bind_ip = local_ip_for_router()
-    payload = make_payload(root_hash)
+    payload = make_payload(root_hash, persist=args.persist)
     same_lan = likely_same_lan(bind_ip, ROUTER_IP)
 
     with tempfile.TemporaryDirectory(prefix="fh_ssh_") as tmp:
@@ -287,7 +482,12 @@ def main() -> int:
             if advance:
                 original_sms_enabled = str(advance.get("SmsDisable")) == "0"
 
-            print("Sending SSH enable commands...")
+            if password_changed:
+                print("Applying SSH password update...")
+            elif args.persist:
+                print("Enabling SSH with reboot persistence...")
+            else:
+                print("Sending SSH enable commands...")
             print(f"Local callback address: {bind_ip}:{HTTP_PORT}")
             if not same_lan:
                 print(
@@ -300,12 +500,8 @@ def main() -> int:
                 send_http_fetch_commands(client, f"http://{bind_ip}:{HTTP_PORT}/ssh_enable.sh")
 
                 if wait_for_ssh():
-                    print("")
-                    print("SSH is enabled.")
-                    print(f"Login command: ssh root@{ROUTER_IP}")
-                    print(f"Password: {password}")
-                    print("")
-                    print("Note: run this file again after a router reboot.")
+                    save_password_safely(password)
+                    print_success(password, args.persist, password_changed)
                     return 0
 
                 print("HTTP delivery did not open SSH; trying inline payload fallback...")
@@ -313,15 +509,14 @@ def main() -> int:
             send_inline_payload(client, payload)
 
             if wait_for_ssh(timeout=50):
-                print("")
-                print("SSH is enabled.")
-                print(f"Login command: ssh root@{ROUTER_IP}")
-                print(f"Password: {password}")
-                print("")
-                print("Note: run this file again after a router reboot.")
+                save_password_safely(password)
+                print_success(password, args.persist, password_changed)
                 return 0
 
-            print("SSH did not open. Try running this file again while connected to the router Wi-Fi/LAN.")
+            print(
+                "SSH did not open. Try running this file again while connected "
+                "to the router Wi-Fi/LAN."
+            )
             return 3
         finally:
             with contextlib.suppress(Exception):
